@@ -47,3 +47,36 @@ def test_rmsnorm_scale_invariant_and_keeps_dtype():
     assert list(dict(norm.named_parameters())) == ["weight"]
     norm_bf16 = norm.to(torch.bfloat16)
     assert norm_bf16(x.to(torch.bfloat16)).dtype == torch.bfloat16
+
+
+import torch.nn.functional as F
+from model import SwiGLU
+
+
+def test_swiglu_shapes_params_names():
+    cfg = tiny_config()
+    ffn = SwiGLU(cfg)
+    x = torch.randn(2, 5, cfg.hidden_size)
+    assert ffn(x).shape == (2, 5, cfg.hidden_size)
+    assert sum(p.numel() for p in ffn.parameters()) == 3 * cfg.hidden_size * cfg.intermediate_size
+    assert sorted(n for n, _ in ffn.named_parameters()) == [
+        "down_proj.weight", "gate_proj.weight", "up_proj.weight"]
+
+
+def test_swiglu_matches_formula():
+    torch.manual_seed(0)
+    cfg = tiny_config()
+    ffn = SwiGLU(cfg)
+    x = torch.randn(2, 5, cfg.hidden_size)
+    g = x @ ffn.gate_proj.weight.T      # Linear stores weight as (out, in)
+    u = x @ ffn.up_proj.weight.T
+    expected = (F.silu(g) * u) @ ffn.down_proj.weight.T
+    assert torch.allclose(ffn(x), expected, atol=1e-5)
+
+
+def test_swiglu_closed_gate_blocks_everything():
+    cfg = tiny_config()
+    ffn = SwiGLU(cfg)
+    with torch.no_grad():
+        ffn.gate_proj.weight.zero_()    # every gate = 0, so silu(0) = 0
+    assert torch.all(ffn(torch.randn(2, 5, cfg.hidden_size)) == 0)

@@ -16,3 +16,16 @@ class RMSNorm(nn.Module):
         X_2 = X / (mean_sq + self.eps) ** 0.5
         X_3 = X_2.to(input_dtype) * self.weight
         return X_3
+
+
+class SwiGLU(nn.Module):
+    def __init__(self,config):
+        super().__init__()
+        self.D = config.hidden_size
+        self.H = config.intermediate_size
+        self.gate_proj = nn.Linear(self.D,self.H,bias=False)
+        self.up_proj = nn.Linear(self.D,self.H,bias=False)
+        self.down_proj = nn.Linear(self.H,self.D,bias=False)
+
+    def forward(self,X):
+        return self.down_proj(F.silu(self.gate_proj(X))*self.up_proj(X))
