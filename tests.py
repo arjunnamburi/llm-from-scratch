@@ -80,3 +80,41 @@ def test_swiglu_closed_gate_blocks_everything():
     with torch.no_grad():
         ffn.gate_proj.weight.zero_()    # every gate = 0, so silu(0) = 0
     assert torch.all(ffn(torch.randn(2, 5, cfg.hidden_size)) == 0)
+
+
+from model import RotaryEmbedding, apply_rope, rotate_half
+
+
+def test_rotate_half_is_half_split():
+    x = torch.tensor([1., 2., 3., 4.])
+    assert torch.equal(rotate_half(x), torch.tensor([-3., -4., 1., 2.]))
+
+
+def test_rope_inv_freq_and_tables():
+    cfg = tiny_config()
+    d = cfg.head_dim
+    rope = RotaryEmbedding(cfg)
+    f = rope.inv_freq
+    assert f.shape == (d // 2,)
+    assert torch.isclose(f[0], torch.tensor(1.0))                      # fastest pair: 1 rad/token
+    assert torch.isclose(f[-1], torch.tensor(cfg.rope_theta ** (-(d - 2) / d)), rtol=1e-4)
+    assert torch.all(f[1:] < f[:-1])                                   # each pair slower than the last
+    assert "inv_freq" not in rope.state_dict()
+    cos, sin = rope(torch.arange(10))
+    assert cos.shape == sin.shape == (10, d)
+    assert torch.allclose(cos[0], torch.ones(d)) and torch.allclose(sin[0], torch.zeros(d))  # position 0: no rotation
+    assert torch.equal(cos[:, : d // 2], cos[:, d // 2 :])             # angles repeated twice
+
+
+def test_rope_keeps_length_and_score_depends_only_on_distance():
+    torch.manual_seed(0)
+    cfg = tiny_config()
+    d, T = cfg.head_dim, 20
+    cos, sin = RotaryEmbedding(cfg)(torch.arange(T))
+    q = torch.randn(d).expand(1, 1, T, d)   # the same q vector at every position
+    k = torch.randn(d).expand(1, 1, T, d)   # the same k vector at every position
+    q_rot, k_rot = apply_rope(q, k, cos, sin)
+    assert torch.allclose(q_rot.norm(dim=-1), q.norm(dim=-1), atol=1e-5)   # rotation keeps length
+    scores = (q_rot @ k_rot.transpose(-2, -1))[0, 0]                     # (T, T)
+    assert torch.allclose(scores[:-1, :-1], scores[1:, 1:], atol=1e-4)   # shift both by 1 → same scores
+    assert torch.isclose(scores[2, 5], scores[12, 15], atol=1e-4)        # the example from the explanation
