@@ -118,3 +118,53 @@ def test_rope_keeps_length_and_score_depends_only_on_distance():
     scores = (q_rot @ k_rot.transpose(-2, -1))[0, 0]                     # (T, T)
     assert torch.allclose(scores[:-1, :-1], scores[1:, 1:], atol=1e-4)   # shift both by 1 → same scores
     assert torch.isclose(scores[2, 5], scores[12, 15], atol=1e-4)        # the example from the explanation
+
+
+from model import Attention
+
+
+def _attn_setup(T=6):
+    torch.manual_seed(0)
+    cfg = tiny_config()                       # 4 query heads, 2 K/V heads, head_dim 16
+    attn = Attention(cfg)
+    cos, sin = RotaryEmbedding(cfg)(torch.arange(T))
+    x = torch.randn(2, T, cfg.hidden_size)
+    return cfg, attn, cos, sin, x
+
+
+def test_attention_shapes_and_names():
+    cfg, attn, cos, sin, x = _attn_setup()
+    assert attn(x, cos, sin).shape == x.shape
+    kv = cfg.num_key_value_heads * cfg.head_dim
+    assert attn.k_proj.weight.shape == (kv, cfg.hidden_size)
+    assert attn.v_proj.weight.shape == (kv, cfg.hidden_size)
+    assert attn.q_proj.bias is not None and attn.o_proj.bias is None
+
+
+def test_attention_is_causal():
+    cfg, attn, cos, sin, x = _attn_setup()
+    y1 = attn(x, cos, sin)
+    x2 = x.clone()
+    x2[:, 4:] = torch.randn_like(x2[:, 4:])  # change only tokens 4 and 5
+    y2 = attn(x2, cos, sin)
+    assert torch.allclose(y1[:, :4], y2[:, :4], atol=1e-6)   # tokens 0-3 must not notice
+
+
+def test_attention_groups_heads_correctly():
+    # Slow reference: loop over query heads, query head h reads K/V head h // n_rep.
+    cfg, attn, cos, sin, x = _attn_setup()
+    B, T, D = x.shape
+    hd, n_rep = attn.head_dim, attn.n_rep
+    q = attn.q_proj(x).view(B, T, attn.n_heads, hd).transpose(1, 2)
+    k = attn.k_proj(x).view(B, T, attn.n_kv_heads, hd).transpose(1, 2)
+    v = attn.v_proj(x).view(B, T, attn.n_kv_heads, hd).transpose(1, 2)
+    q, k = apply_rope(q, k, cos, sin)
+    allowed = torch.ones(T, T, dtype=torch.bool).tril()
+    outs = []
+    for h in range(attn.n_heads):
+        g = h // n_rep
+        s = (q[:, h] @ k[:, g].transpose(-2, -1)) / hd ** 0.5
+        s = s.masked_fill(~allowed, float("-inf"))
+        outs.append(F.softmax(s, dim=-1) @ v[:, g])
+    expected = attn.o_proj(torch.cat(outs, dim=-1))
+    assert torch.allclose(attn(x, cos, sin), expected, atol=1e-5)
