@@ -87,3 +87,58 @@ class Attention(nn.Module):
         a5 = (a4.transpose(-3,-2)).reshape(B,T,D)
         return self.o_proj(a5)
 
+
+class DecoderLayer(nn.Module):
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        D = config.hidden_size          # 896
+        eps = config.rms_norm_eps       # 1e-6
+        self.input_layernorm = RMSNorm(D,eps)
+        self.self_attn = Attention(config)
+        self.post_attention_layernorm = RMSNorm(D,eps)
+        self.mlp = SwiGLU(config)
+
+    def forward(self, x, cos, sin):
+        h = x + self.self_attn(self.input_layernorm(x),cos,sin)
+        return h + self.mlp(self.post_attention_layernorm(h))
+
+
+class QwenModel(nn.Module):
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        V = config.vocab_size              # 151936
+        D = config.hidden_size             # 896
+        n_layers = config.num_hidden_layers  # 24
+        eps = config.rms_norm_eps          # 1e-6
+        self.embed_tokens = nn.Embedding(V,D)
+        self.rotary_emb = RotaryEmbedding(config)
+        self.layers = nn.ModuleList([DecoderLayer(config) for _ in range(n_layers)])
+        self.norm = RMSNorm(D,eps)
+
+    def forward(self, input_ids):
+        B, T = input_ids.shape
+        positions = torch.arange(T, device=input_ids.device)
+        a1 = self.embed_tokens(input_ids)
+        c,s = self.rotary_emb(positions)
+        c = c.to(a1.dtype)
+        s = s.to(a1.dtype)
+        for layer in self.layers:
+            a1 = layer(a1,c,s)
+        a2 = self.norm(a1)
+        return a2
+
+
+class QwenForCausalLM(nn.Module):
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        V = config.vocab_size          # 151936
+        D = config.hidden_size         # 896
+        self.model = QwenModel(config)
+        self.lm_head = nn.Linear(D,V,bias=False)
+        if config.tie_word_embeddings:
+            # one line: make lm_head's weight the same tensor as the embedding's
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+    def forward(self, input_ids):
+        a1 = self.model(input_ids)
+        return self.lm_head(a1)

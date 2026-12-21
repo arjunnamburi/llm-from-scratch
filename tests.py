@@ -168,3 +168,52 @@ def test_attention_groups_heads_correctly():
         outs.append(F.softmax(s, dim=-1) @ v[:, g])
     expected = attn.o_proj(torch.cat(outs, dim=-1))
     assert torch.allclose(attn(x, cos, sin), expected, atol=1e-5)
+
+
+from config import ModelConfig
+from model import QwenForCausalLM
+
+
+def test_full_model_shapes():
+    cfg = tiny_config()
+    lm = QwenForCausalLM(cfg)
+    ids = torch.randint(0, cfg.vocab_size, (2, 5))
+    assert lm(ids).shape == (2, 5, cfg.vocab_size)
+
+
+def test_names_match_qwen_checkpoint_and_weights_are_tied():
+    lm = QwenForCausalLM(tiny_config())          # 2 layers
+    keys = set(lm.state_dict())
+    for k in ["model.embed_tokens.weight", "model.norm.weight", "lm_head.weight",
+              "model.layers.0.self_attn.q_proj.bias", "model.layers.0.self_attn.k_proj.bias",
+              "model.layers.1.mlp.down_proj.weight",
+              "model.layers.1.post_attention_layernorm.weight"]:
+        assert k in keys, k
+    assert "lm_head.bias" not in keys
+    assert not any("inv_freq" in k for k in keys)
+    assert len(keys) == 2 * 12 + 3                  # 12 tensors per layer + embed, norm, lm_head
+    assert lm.lm_head.weight is lm.model.embed_tokens.weight
+
+
+def test_real_qwen_size_param_count():
+    with torch.device("meta"):                      # shapes only, no memory used
+        lm = QwenForCausalLM(ModelConfig())
+    assert sum(p.numel() for p in lm.parameters()) == 494_032_768
+
+
+def test_full_model_is_causal_and_can_learn():
+    torch.manual_seed(0)
+    cfg = tiny_config()
+    lm = QwenForCausalLM(cfg)
+    ids = torch.randint(0, cfg.vocab_size, (2, 16))
+    ids2 = ids.clone()
+    ids2[:, 10:] = torch.randint(0, cfg.vocab_size, (2, 6))
+    assert torch.allclose(lm(ids)[:, :10], lm(ids2)[:, :10], atol=1e-5)
+    opt = torch.optim.AdamW(lm.parameters(), lr=3e-3)
+    losses = []
+    for _ in range(100):                            # overfit one batch
+        logits = lm(ids[:, :-1])
+        loss = F.cross_entropy(logits.reshape(-1, cfg.vocab_size), ids[:, 1:].reshape(-1))
+        opt.zero_grad(); loss.backward(); opt.step()
+        losses.append(loss.item())
+    assert losses[-1] < 0.5 * losses[0]
