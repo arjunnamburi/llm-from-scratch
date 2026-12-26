@@ -217,3 +217,28 @@ def test_full_model_is_causal_and_can_learn():
         opt.zero_grad(); loss.backward(); opt.step()
         losses.append(loss.item())
     assert losses[-1] < 0.5 * losses[0]
+
+
+from loader import load_qwen_weights
+
+
+def test_loader_round_trip_and_tying():
+    torch.manual_seed(0)
+    src, dst = QwenForCausalLM(tiny_config()), QwenForCausalLM(tiny_config())
+    sd = {k: v.to(torch.bfloat16) for k, v in src.state_dict().items() if k != "lm_head.weight"}
+    load_qwen_weights(dst, sd)                       # like Qwen's file: bf16, no lm_head
+    ids = torch.randint(0, 512, (1, 8))
+    for k, v in sd.items():
+        assert torch.equal(dst.state_dict()[k], v.float()), k
+    assert torch.equal(dst.lm_head.weight, sd["model.embed_tokens.weight"].float())
+    assert dst(ids).shape == (1, 8, 512)
+
+
+def test_loader_rejects_bad_shape_and_missing():
+    sd = {k: v.clone() for k, v in QwenForCausalLM(tiny_config()).state_dict().items()}
+    bad = dict(sd); bad["model.layers.0.self_attn.q_proj.weight"] = sd["model.layers.0.self_attn.q_proj.bias"]
+    with pytest.raises(ValueError):                  # the broadcasting trap
+        load_qwen_weights(QwenForCausalLM(tiny_config()), bad)
+    short = dict(sd); del short["model.norm.weight"]
+    with pytest.raises(RuntimeError):                # a parameter left random
+        load_qwen_weights(QwenForCausalLM(tiny_config()), short)
